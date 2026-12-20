@@ -1,59 +1,42 @@
 name: cd
-# Al hacer commit en main: construye la imagen EN EL PC (runner propio, usa el caché de Docker), la sube al registro
-# y reinicia el servicio en el clúster AKS de Azure. Requiere el runner encendido (Escritorio\iniciar-runners.bat) y Docker Desktop abierto.
+# Al hacer commit en main: GitHub construye la imagen (con caché), la sube a ECR y reinicia el servicio en el clúster EKS "comedor".
+# Sin claves guardadas: entra a AWS por OIDC con el rol comedor-github (solo ECR comedor/* y el namespace comedor).
 on:
   workflow_dispatch:
   push:
     branches: [main]
 permissions:
   contents: read
-  packages: write
+  id-token: write
 concurrency:
   group: cd
   cancel-in-progress: true
+env:
+  AWS_REGION: us-west-2
+  AWS_ROLE: arn:aws:iam::012875038716:role/comedor-github
+  SERVICIO: comensales-reservas-service
 jobs:
   desplegar:
-    runs-on: [self-hosted, pc-julio]
-    defaults:
-      run:
-        shell: C:/gitbash/bin/bash.exe --noprofile --norc -e -o pipefail {0}
-    env:
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Docker aislado (cada runner con su propia sesión)
-        run: |
-          DC="$RUNNER_TEMP/docker"; DCU="$(cygpath -u "$DC")"
-          mkdir -p "$DCU" && cp -r ~/.docker/. "$DCU/" 2>/dev/null || true
-          [ -f "$DCU/config.json" ] && sed -i '/credsStore/d;/credHelpers/d' "$DCU/config.json" || echo '{}' > "$DCU/config.json"
-          echo "DOCKER_CONFIG=$DC" >> "$GITHUB_ENV"
-
-      - name: Login en GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v3
       - name: Construir y subir la imagen
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/comedor/${{ env.SERVICIO }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Reiniciar en EKS
         run: |
-          OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr 'A-Z' 'a-z')
-          IMG=ghcr.io/$OWNER/comensales-reservas-service
-          docker build -t $IMG:latest --label org.opencontainers.image.source=https://github.com/${{ github.repository }} .
-          docker push $IMG:latest
-      - name: Reiniciar en AKS
-        run: |
-          KUBECONFIG_FILE="$RUNNER_TEMP/kube-aks.yaml"
-          python - "$KUBECONFIG_FILE" <<'PY'
-          import base64, json, os, sys, urllib.parse, urllib.request
-          E = os.environ
-          datos = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": E["AZURE_CLIENT_ID"], "client_secret": E["AZURE_CLIENT_SECRET"],
-                                          "scope": "https://management.azure.com/.default"}).encode()
-          token = json.load(urllib.request.urlopen(urllib.request.Request(f"https://login.microsoftonline.com/{E['AZURE_TENANT_ID']}/oauth2/v2.0/token", datos), timeout=30))["access_token"]
-          url = (f"https://management.azure.com/subscriptions/{E['AZURE_SUBSCRIPTION_ID']}/resourceGroups/comedor-azure/providers/"
-                 "Microsoft.ContainerService/managedClusters/comedor-aks/listClusterAdminCredential?api-version=2024-05-01")
-          r = json.load(urllib.request.urlopen(urllib.request.Request(url, b"", {"Authorization": "Bearer " + token}), timeout=30))
-          open(sys.argv[1], "wb").write(base64.b64decode(r["kubeconfigs"][0]["value"]))
-          PY
-          export KUBECONFIG="$KUBECONFIG_FILE"
-          kubectl -n comedor rollout restart deploy/comensales-reservas-service
-          kubectl -n comedor rollout status deploy/comensales-reservas-service --timeout=600s
+          aws eks update-kubeconfig --name comedor
+          kubectl -n comedor rollout restart deploy/$SERVICIO
+          kubectl -n comedor rollout status deploy/$SERVICIO --timeout=600s
